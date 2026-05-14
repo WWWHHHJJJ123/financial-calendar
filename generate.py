@@ -2,12 +2,14 @@ import json
 import hashlib
 import logging
 import re
+import os
+import pickle
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 from ics import Calendar, Event, DisplayAlarm
-from dateutil.rrule import rrule, MONTHLY, YEARLY
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
@@ -15,483 +17,636 @@ log = logging.getLogger(__name__)
 OUTPUT_DIR = Path("output")
 OUTPUT_DIR.mkdir(exist_ok=True)
 ICS_FILE = OUTPUT_DIR / "calendar.ics"
+CACHE_FILE = Path("cache.pkl")
 
-TZ_BEIJING = "Asia/Shanghai"
-TZ_NY = "America/New_York"
-TZ_LONDON = "Europe/London"
-TZ_TOKYO = "Asia/Tokyo"
-TZ_FRANKFURT = "Europe/Berlin"
-
-CAT_COLORS = {
-    "央行会议": "#FF0000",
-    "中国经济数据": "#FF6600",
-    "美国经济数据": "#0066FF",
-    "欧洲经济数据": "#0099CC",
-    "日本经济数据": "#CC0066",
-    "中国重要会议": "#CC0000",
-    "债券发行": "#996600",
-    "OPEC/能源": "#008000",
-    "加密货币": "#FF9900",
-    "地缘政治": "#800080",
-}
-
+# ── 工具函数 ─────────────────────────────────────────
 
 def event_id(title, dt):
     return hashlib.md5(f"{title}{dt.isoformat()}".encode()).hexdigest()[:8]
 
 
-def make_event(title, dt, category, description="", location="", tz=TZ_BEIJING):
+def make_event(title, dt, category, description="", url=""):
+    """创建日历事件，带利好/利空标注和链接"""
     e = Event()
-    e.name = f"[{category}] {title}"
+    e.name = title
     e.begin = dt.isoformat()
     e.make_all_day()
     e.uid = event_id(title, dt) + "@financial-calendar"
     e.categories = [category]
-    if description:
-        e.description = description
-    if location:
-        e.location = location
 
+    # 描述：解读 + 链接
+    desc_parts = []
+    if description:
+        desc_parts.append(description)
+    if url:
+        desc_parts.append(f"详情: {url}")
+    if desc_parts:
+        e.description = "\n\n".join(desc_parts)
+
+    # URL 附加到事件
+    if url:
+        e.url = url
+
+    # 当天早上提醒
     alarm = DisplayAlarm(trigger=timedelta(hours=9))
     e.alarms.append(alarm)
 
     return e
 
 
-# ═══════════════════════════════════════════
-# 中国市场
-# ═══════════════════════════════════════════
+def _clean_num(v):
+    """清理数值字符串: '0.7%' → 0.7, '1.2M' → 1200000, '-2.5B' → -2500000000"""
+    if v is None:
+        return None
+    s = str(v).strip().replace("&nbsp;", "").replace("%", "").replace(",", "")
+    # 处理 K/M/B 后缀
+    s = s.upper()
+    try:
+        if s.endswith("K"):
+            return float(s[:-1]) * 1000
+        elif s.endswith("M"):
+            return float(s[:-1]) * 1000000
+        elif s.endswith("B"):
+            return float(s[:-1]) * 1000000000
+        return float(s)
+    except (ValueError, TypeError):
+        return None
+
+
+def impact_label(actual, forecast, previous):
+    """判断利好/利空"""
+    a = _clean_num(actual)
+    f = _clean_num(forecast)
+    if a is None or f is None:
+        return ""
+    if abs(f) < 0.0001:
+        return ""
+    diff = a - f
+    pct = (diff / abs(f)) * 100
+    if pct > 0.5:
+        return "🟢 利好"
+    elif pct < -0.5:
+        return "🔴 利空"
+    else:
+        return "⚪ 中性"
+
+
+def format_value(v):
+    """格式化数值"""
+    n = _clean_num(v)
+    if n is None:
+        return str(v).replace("&nbsp;", "").strip() if v else "N/A"
+    if abs(n) >= 10000:
+        return f"{n:,.0f}"
+    elif abs(n) >= 1:
+        return f"{n:.2f}"
+    else:
+        return f"{n:.4f}"
+
+
+# ── 预设数据（固定会议 + 数据发布日历）─────────────────
 
 def china_political_meetings(year):
-    """中国重要政治会议"""
     events = []
-    # 两会通常在3月初
     events.append(make_event(
-        "全国两会（人大+政协）开幕",
+        "📋 全国两会开幕",
         date(year, 3, 5),
         "中国重要会议",
-        "关注政府工作报告中的GDP目标、财政赤字率、专项债额度等关键数字"
+        "政府工作报告：GDP目标、财政赤字率、专项债额度 → 决定全年政策基调",
+        "https://www.gov.cn/"
     ))
     events.append(make_event(
-        "全国两会闭幕（总理记者会）",
+        "📋 全国两会闭幕 / 总理记者会",
         date(year, 3, 11),
         "中国重要会议",
-        "总理答记者问，关注政策信号"
+        "总理答记者问，关注经济政策和改革信号",
+        "https://www.gov.cn/"
     ))
-    # 中央经济工作会议通常在12月中旬
     events.append(make_event(
-        "中央经济工作会议（预计）",
+        "📋 中央经济工作会议（预计）",
         date(year, 12, 15),
         "中国重要会议",
-        "定调下一年经济政策方向，最重要的经济会议之一"
+        "定调下一年经济政策方向，最重要的经济会议",
+        "https://www.gov.cn/"
     ))
-    # 政治局会议（每季度经济议题）
-    for m, label in [(4, "一季度经济"), (7, "半年经济"), (10, "三季度经济"), (12, "四季度经济")]:
+    for m, label in [(4, "一季度"), (7, "半年"), (10, "三季度"), (12, "四季度")]:
         events.append(make_event(
-            f"政治局会议（{label}议题）",
+            f"📋 政治局会议（{label}经济）",
             date(year, m, 25),
             "中国重要会议",
-            "分析当前经济形势，部署下阶段政策"
+            "分析当前经济形势，部署下阶段政策方向",
+            "https://www.gov.cn/"
         ))
-    # 央行货政委例会
     for m in [1, 4, 7, 10]:
         events.append(make_event(
-            "央行货币政策委员会季度例会",
+            "🏦 央行货币政策委员会例会",
             date(year, m, 15),
             "央行会议",
-            "关注货币政策基调变化：稳健/宽松/紧缩"
+            "货币政策基调信号：稳健/宽松/紧缩",
+            "http://www.pbc.gov.cn/"
         ))
     return events
 
 
 def china_economic_data(year):
-    """中国经济数据发布时间（按月推算）"""
     events = []
-    data_items = [
-        ("CPI / PPI", 9, "通胀数据，直接影响货币政策空间"),
-        ("PMI（官方制造业+非制造业）", 30, "每月最后一天发布，经济先行指标"),
-        ("财新PMI", 3, "中小企业和出口导向型企业的景气度"),
-        ("社融/M2/新增人民币贷款", 10, "信用周期核心指标，A股流动性风向标"),
-        ("进出口贸易数据", 7, "关注出口增速和贸易顺差变化"),
-        ("工业增加值/社消零售总额/固定资产投资", 15, "实体经济三大核心数据"),
-        ("GDP（季度）", 16, "季度经济增速"),
-        ("LPR报价日", 20, "贷款市场报价利率，每月20日"),
-        ("MLF操作日", 15, "中期借贷便利，央行流动性管理工具"),
-        ("70城房价指数", 15, "房地产市场温度计"),
+    items = [
+        ("CPI / PPI 月度数据", 9, "通胀指标，影响货币政策空间", "https://www.stats.gov.cn/"),
+        ("PMI（官方制造业+非制造业）", 30, "经济先行指标，>50扩张 <50收缩", "https://www.stats.gov.cn/"),
+        ("财新PMI", 3, "中小企业及出口导向景气度", "https://www.investing.com/economic-calendar/chinese-caixin-manufacturing-pmi-711"),
+        ("社融 / M2 / 新增贷款", 10, "信用周期核心指标，A股流动性风向标", "http://www.pbc.gov.cn/"),
+        ("进出口贸易数据", 7, "出口增速和贸易顺差变化", "http://www.customs.gov.cn/"),
+        ("工业增加值 / 社消零售 / 固投", 15, "实体经济三大核心月度数据", "https://www.stats.gov.cn/"),
+        ("GDP（季度）", 16, "季度经济增速", "https://www.stats.gov.cn/"),
+        ("LPR 报价日", 20, "贷款市场报价利率，影响房贷和企业融资成本", "http://www.pbc.gov.cn/"),
+        ("MLF 操作日", 15, "中期借贷便利，央行流动性调节工具", "http://www.pbc.gov.cn/"),
+        ("70城房价指数", 15, "房地产温度计", "https://www.stats.gov.cn/"),
     ]
-    for name, day, desc in data_items:
+    for name, day, desc, url in items:
         for month in range(1, 13):
             try:
                 d = date(year, month, min(day, 28))
             except ValueError:
                 d = date(year, month, 28)
-            events.append(make_event(name, d, "中国经济数据", desc, tz=TZ_BEIJING))
-
+            events.append(make_event(name, d, "中国经济数据", desc, url))
     return events
 
 
-# ═══════════════════════════════════════════
-# 美国市场
-# ═══════════════════════════════════════════
-
 def us_fomc_meetings(year):
-    """FOMC 利率决议会议时间（2026年预计）"""
     events = []
-    fomc_dates_2026 = [
-        (1, 28), (3, 18), (5, 6), (6, 17),
-        (7, 29), (9, 16), (11, 5), (12, 16),
-    ]
-    for m, d in fomc_dates_2026:
+    fomc = [(1, 28), (3, 18), (5, 6), (6, 17), (7, 29), (9, 16), (11, 5), (12, 16)]
+    for m, d in fomc:
+        is_sep = m in [3, 6, 9, 12]
         events.append(make_event(
-            "FOMC 利率决议 + 点阵图/经济展望" if m in [3, 6, 9, 12] else "FOMC 利率决议",
+            "🏦 FOMC 利率决议" + (" + 点阵图/经济展望" if is_sep else ""),
             date(year, m, d),
             "央行会议",
-            "美联储利率决议，全球资产定价的锚。季末会议有点阵图和经济展望。注意次日凌晨2:00（北京时间）公布",
-            "Washington DC",
-            TZ_NY,
+            "次日凌晨2:00(北京时间)公布。季末会议有点阵图和经济展望，市场波动最大",
+            "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
         ))
-    # 会议纪要（决议后3周）
-    for m, d in fomc_dates_2026:
-        minute_date = date(year, m, d) + timedelta(weeks=3)
         events.append(make_event(
-            "FOMC 会议纪要",
-            minute_date,
+            "📄 FOMC 会议纪要",
+            date(year, m, d) + timedelta(weeks=3),
             "央行会议",
-            "更详细的讨论内容，关注委员对利率路径的分歧"
+            "详细讨论内容，关注委员对利率路径的分歧",
+            "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
         ))
     return events
 
 
 def us_economic_data(year):
-    """美国经济数据发布时间"""
     events = []
-    data_map = {
-        "CPI（消费者物价指数）": (12, "最核心通胀指标，直接影响加息/降息预期"),
-        "PPI（生产者物价指数）": (13, "通胀前瞻指标"),
-        "PCE（个人消费支出物价指数）": (27, "美联储最看重的通胀指标"),
-        "非农就业 + 失业率": (7, "每月第一个周五，就业市场核心数据"),
-        "GDP（季度）": (26, "季度经济增速"),
-        "ISM 制造业 PMI": (1, "制造业景气度"),
-        "ISM 服务业 PMI": (3, "服务业景气度"),
-        "零售销售": (15, "消费支出数据"),
-        "消费者信心指数（密歇根大学）": (14, "消费者信心前瞻"),
-        "JOLTS 职位空缺": (2, "劳动力市场供需状况"),
-    }
-    for name, (day, desc) in data_map.items():
+    items = [
+        ("CPI 消费者物价指数", 12, "最核心通胀指标，直接决定加息/降息预期", "https://www.investing.com/economic-calendar/cpi-733"),
+        ("PPI 生产者物价指数", 13, "通胀前瞻指标，CPI的前奏", "https://www.investing.com/economic-calendar/producer-price-index-738"),
+        ("PCE 物价指数", 27, "美联储最看重的通胀指标", "https://www.investing.com/economic-calendar/pce-price-index-905"),
+        ("非农就业 + 失业率", 7, "每月第一个周五，就业市场最核心数据", "https://www.investing.com/economic-calendar/nonfarm-payrolls-227"),
+        ("GDP（季度）", 26, "季度经济增速", "https://www.investing.com/economic-calendar/gdp-375"),
+        ("ISM 制造业 PMI", 1, "制造业景气度", "https://www.investing.com/economic-calendar/ism-manufacturing-pmi-173"),
+        ("ISM 服务业 PMI", 3, "服务业景气度", "https://www.investing.com/economic-calendar/ism-non-manufacturing-pmi-176"),
+        ("零售销售", 15, "消费支出数据，经济动力核心", "https://www.investing.com/economic-calendar/retail-sales-256"),
+        ("密歇根消费者信心", 14, "消费者信心前瞻指标", "https://www.investing.com/economic-calendar/michigan-consumer-sentiment-102"),
+        ("JOLTS 职位空缺", 2, "劳动力市场供需状况", "https://www.investing.com/economic-calendar/jolts-job-openings-1057"),
+    ]
+    for name, day, desc, url in items:
         for month in range(1, 13):
             try:
                 d = date(year, month, min(day, 28))
             except ValueError:
                 d = date(year, month, 28)
-            events.append(make_event(name, d, "美国经济数据", desc, tz=TZ_NY))
+            events.append(make_event(name, d, "美国经济数据", desc, url))
     return events
 
 
-# ═══════════════════════════════════════════
-# 欧洲市场
-# ═══════════════════════════════════════════
-
-def ecb_meetings(year):
-    """欧央行利率决议"""
+def ecb_boe_boj_meetings(year):
     events = []
-    ecb_dates_2026 = [
-        (1, 22), (3, 12), (4, 23), (6, 11),
-        (7, 23), (9, 10), (10, 29), (12, 17),
-    ]
-    for m, d in ecb_dates_2026:
+    ecb = [(1, 22), (3, 12), (4, 23), (6, 11), (7, 23), (9, 10), (10, 29), (12, 17)]
+    for m, d in ecb:
         events.append(make_event(
-            "ECB 利率决议",
+            "🏦 ECB 欧央行利率决议",
             date(year, m, d),
             "央行会议",
-            "欧央行利率决议，影响欧元和欧债。注意北京时间20:45公布，21:30拉加德发布会",
-            "Frankfurt",
-            TZ_FRANKFURT,
+            "北京时间20:45公布，21:30拉加德发布会",
+            "https://www.ecb.europa.eu/press/calendars/mgcgc/html/index.en.html"
         ))
-    return events
-
-
-def boe_meetings(year):
-    """英央行利率决议"""
-    events = []
-    boe_dates = [(2, 5), (3, 26), (5, 7), (6, 25), (8, 6), (9, 24), (11, 5), (12, 17)]
-    for m, d in boe_dates:
+    boe = [(2, 5), (3, 26), (5, 7), (6, 25), (8, 6), (9, 24), (11, 5), (12, 17)]
+    for m, d in boe:
         events.append(make_event(
-            "BOE 利率决议",
+            "🏦 BOE 英央行利率决议",
             date(year, m, d),
             "央行会议",
-            "英国央行利率决议，影响英镑",
-            "London",
-            TZ_LONDON,
+            "影响英镑汇率和英债",
+            "https://www.bankofengland.co.uk/news"
         ))
-    return events
-
-
-# ═══════════════════════════════════════════
-# 日本市场
-# ═══════════════════════════════════════════
-
-def boj_meetings(year):
-    """日本央行利率决议"""
-    events = []
-    boj_dates = [(1, 23), (3, 19), (4, 28), (6, 19), (7, 30), (9, 18), (10, 30), (12, 18)]
-    for m, d in boj_dates:
+    boj = [(1, 23), (3, 19), (4, 28), (6, 19), (7, 30), (9, 18), (10, 30), (12, 18)]
+    for m, d in boj:
         events.append(make_event(
-            "BOJ 利率决议 + 经济展望" if m in [1, 4, 7, 10] else "BOJ 利率决议",
+            "🏦 BOJ 日央行利率决议" + (" + 经济展望" if m in [1, 4, 7, 10] else ""),
             date(year, m, d),
             "央行会议",
-            "日本央行利率决议。注意如有变动可能引发日元剧烈波动，影响套息交易",
-            "Tokyo",
-            TZ_TOKYO,
+            "如有变动可能引发日元剧烈波动，影响套息交易和全球风险资产",
+            "https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm"
         ))
     return events
 
 
-# ═══════════════════════════════════════════
-# OPEC/能源
-# ═══════════════════════════════════════════
-
-def opec_meetings(year):
-    """OPEC+ 会议"""
+def opec_and_crypto_events(year):
     events = []
-    opec_dates = [(6, 1), (12, 1)]
-    for m, d in opec_dates:
-        events.append(make_event(
-            "OPEC+ 部长级会议",
-            date(year, m, d),
-            "OPEC/能源",
-            "决定产量政策，直接影响油价。每半年一次",
-            "Vienna",
-        ))
-    # 每月联合监督委员会
+    events.append(make_event("🛢️ OPEC+ 部长级会议", date(year, 6, 1), "OPEC/能源",
+        "决定产量政策，直接影响油价。半年一次", "https://www.opec.org/opec_web/en/"))
+    events.append(make_event("🛢️ OPEC+ 部长级会议", date(year, 12, 1), "OPEC/能源",
+        "决定产量政策，直接影响油价。半年一次", "https://www.opec.org/opec_web/en/"))
     for m in range(1, 13):
-        if (m, 1) not in [(6, 1), (12, 1)]:
-            events.append(make_event(
-                "OPEC+ JMMC 会议",
-                date(year, m, 3),
-                "OPEC/能源",
-                "联合部长级监督委员会，评估减产执行情况"
-            ))
+        if m not in (6, 12):
+            events.append(make_event("🛢️ OPEC+ JMMC 监督会议", date(year, m, 3), "OPEC/能源",
+                "联合部长级监督委员会，评估减产执行情况"))
+    # 加密货币
+    for m in [3, 6, 9, 12]:
+        events.append(make_event(f"₿ BTC ETF 季度再平衡", date(year, m, 28), "加密货币",
+            "机构ETF调仓窗口，关注资金流向", "https://www.investing.com/crypto/bitcoin"))
+    events.append(make_event("₿ 欧盟 MiCA 法规全面实施", date(2026, 7, 1), "加密货币",
+        "欧盟加密资产市场监管法规全面生效", "https://www.esma.europa.eu/"))
     return events
 
 
-# ═══════════════════════════════════════════
-# 加密货币
-# ═══════════════════════════════════════════
+# ── 实时数据抓取：Investing.com ──────────────────────
 
-def crypto_events(year):
-    """加密货币重要事件"""
+def fetch_investing_data():
+    """
+    抓取 Investing.com 财经日历，获取 actual/forecast/previous。
+    Investing.com 的 API 返回 JSON 包装的 HTML 片段，需要正则解析。
+    """
     events = []
-    # BTC 减半（2028年下一次），2026年暂无
-    events.append(make_event(
-        "BTC ETF 季度再平衡（预计）",
-        date(year, 3, 31),
-        "加密货币",
-        "机构ETF调仓窗口"
-    ))
-    events.append(make_event(
-        "BTC ETF 季度再平衡（预计）",
-        date(year, 6, 30),
-        "加密货币",
-        "机构ETF调仓窗口"
-    ))
-    events.append(make_event(
-        "BTC ETF 季度再平衡（预计）",
-        date(year, 9, 30),
-        "加密货币",
-        "机构ETF调仓窗口"
-    ))
-    events.append(make_event(
-        "BTC ETF 季度再平衡（预计）",
-        date(year, 12, 31),
-        "加密货币",
-        "机构ETF调仓窗口"
-    ))
-    # 加密货币相关监管日期
-    events.append(make_event(
-        "欧盟 MiCA 法规全面实施日",
-        date(2026, 7, 1),
-        "加密货币",
-        "欧盟加密资产市场监管法规全面生效"
-    ))
+    cache = _load_cache()
+
+    # 缓存 2 小时内不重复请求
+    if cache.get("investing_ts"):
+        age = (datetime.now() - cache["investing_ts"]).total_seconds()
+        if age < 7200:
+            return cache.get("investing_events", [])
+
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": "https://www.investing.com/economic-calendar/",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+        url = "https://www.investing.com/economic-calendar/Service/getCalendarFilteredData"
+        resp = requests.get(url, headers=headers, timeout=20)
+        if resp.status_code != 200:
+            log.warning(f"Investing.com HTTP {resp.status_code}")
+            return events
+
+        raw = resp.json()
+        html = raw.get("data", "")
+        if not html:
+            log.warning("Investing.com 返回空数据")
+            return events
+
+        # 用正则拆分每行 <tr ...> ... </tr>
+        rows = re.findall(r'<tr[^>]*event_attr_ID="(\d+)"[^>]*data-event-datetime="([^"]+)"[^>]*>(.*?)</tr>', html, re.DOTALL)
+
+        country_map = {
+            "USD": "US", "GBP": "GB", "EUR": "EU", "JPY": "JP",
+            "CNY": "CN", "CAD": "CA", "AUD": "AU", "NZD": "NZ", "CHF": "CH",
+        }
+
+        cat_map = {
+            "US": "美国经济数据", "CN": "中国经济数据",
+            "EU": "欧洲经济数据", "JP": "日本经济数据",
+            "GB": "欧洲经济数据", "CA": "美国经济数据",
+        }
+
+        for attr_id, dt_str, row_html in rows:
+            try:
+                # 跳过节假日
+                if "Holiday" in row_html and "event_attr_ID" not in row_html:
+                    continue
+
+                # 事件名
+                name_match = re.search(r'class="left event"[^>]*>(.*?)</td>', row_html, re.DOTALL)
+                if not name_match:
+                    continue
+                name = re.sub(r'<[^>]+>', '', name_match.group(1)).strip()
+                name = re.sub(r'\s+', ' ', name)
+                if not name or len(name) < 3:
+                    continue
+
+                # actual / forecast / previous
+                act_m = re.search(r'class="[^"]*\bact\b[^"]*"[^>]*>([^<]+)', row_html)
+                fore_m = re.search(r'class="[^"]*\bfore\b[^"]*"[^>]*>([^<]+)', row_html)
+                prev_m = re.search(r'class="[^"]*\bprev\b[^"]*"[^>]*>([^<]+)', row_html)
+
+                actual = act_m.group(1).strip() if act_m else None
+                forecast = fore_m.group(1).strip() if fore_m else None
+                previous = prev_m.group(1).strip() if prev_m else None
+
+                # 清理 &nbsp;
+                if actual == "&nbsp;":
+                    actual = None
+                if forecast == "&nbsp;":
+                    forecast = None
+                if previous == "&nbsp;":
+                    previous = None
+
+                # 重要级别
+                imp_m = re.search(r'data-img_key="bull(\d)"', row_html)
+                importance = imp_m.group(1) if imp_m else "1"
+
+                # 日期
+                dt = datetime.strptime(dt_str[:10], "%Y/%m/%d").date()
+
+                # 货币 → 国家
+                curr_m = re.search(r'<td[^>]*flagCur[^>]*>\s*(?:<[^>]*>)*\s*(\w+)', row_html, re.DOTALL)
+                country = "US"
+                if curr_m:
+                    curr = curr_m.group(1).strip()
+                    if curr in country_map:
+                        country = country_map[curr]
+
+                cat = cat_map.get(country, "经济数据")
+
+                # 链接
+                link_match = re.search(r'href="(/economic-calendar/[^"]+)"', row_html)
+                url_link = ""
+                if link_match:
+                    url_link = "https://www.investing.com" + link_match.group(1)
+
+                # 构建描述
+                desc_parts = []
+                if previous:
+                    desc_parts.append(f"前值: {format_value(previous)}")
+                if forecast:
+                    desc_parts.append(f"预期: {format_value(forecast)}")
+                if actual:
+                    desc_parts.append(f"实际: {format_value(actual)}")
+                    label = impact_label(actual, forecast, previous)
+                    if label:
+                        desc_parts.append(f"→ {label}")
+
+                desc = " | ".join(desc_parts) if desc_parts else f"重要性: {importance}"
+
+                # 标题加标签
+                title = name
+                if actual and forecast and actual != forecast:
+                    label = impact_label(actual, forecast, previous)
+                    if label:
+                        title = f"{label} {name}"
+
+                if importance == "3":
+                    title = "⭐ " + title
+
+                events.append(make_event(title, dt, cat, desc, url_link))
+
+            except Exception:
+                continue
+
+        log.info(f"Investing.com: 抓取到 {len(events)} 条实时数据")
+
+        cache["investing_ts"] = datetime.now()
+        cache["investing_events"] = events
+        _save_cache(cache)
+
+    except Exception as e:
+        log.warning(f"Investing.com 抓取失败: {e}")
+        events = cache.get("investing_events", [])
+
     return events
 
 
-# ═══════════════════════════════════════════
-# 在线源抓取
-# ═══════════════════════════════════════════
+# ── 实时数据抓取：ForexFactory（备用源）────────────────
 
-def fetch_investing_calendar():
-    """尝试从 Investing.com 抓取财经日历（公开页面解析）"""
+def fetch_forexfactory():
+    """ForexFactory 日历抓取（备用）"""
     events = []
     try:
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
-        url = "https://www.investing.com/economic-calendar/"
+        url = "https://www.forexfactory.com/calendar"
         resp = requests.get(url, headers=headers, timeout=15)
-        if resp.status_code == 200:
-            # 页面中含有嵌入的 JSON 数据
-            match = re.search(r'"eventData"\s*:\s*(\[.+?\])', resp.text, re.DOTALL)
-            if match:
-                raw = match.group(1)
-                data = json.loads(raw)
-                for item in data[:100]:
-                    try:
-                        title = item.get("name", item.get("event", ""))
-                        dt_str = item.get("date", "")
-                        country = item.get("country", "")
-                        importance = item.get("importance", "")
+        if resp.status_code != 200:
+            return events
 
-                        if not title or not dt_str:
-                            continue
-                        dt = datetime.strptime(dt_str[:10], "%Y-%m-%d").date()
-                        category = "美国经济数据" if country == "US" else "经济数据"
-                        if importance == "3":
-                            category = "重要经济数据"
+        # FF 的日历数据通常在 JS 里
+        match = re.search(r'window\.__INITIAL_STATE__\s*=\s*({.+?});', resp.text, re.DOTALL)
+        if not match:
+            return events
 
-                        events.append(make_event(title, dt, category, f"{country} | importance={importance}"))
-                    except Exception:
-                        continue
-            log.info(f"Investing.com: 抓取到 {len(events)} 个事件")
-    except Exception as e:
-        log.warning(f"Investing.com 抓取失败: {e}")
-    return events
+        data = json.loads(match.group(1))
+        cal_entries = data.get("calendar", {}).get("entries", {})
 
+        for entry_id, entry in cal_entries.items():
+            try:
+                name = entry.get("name", "").strip()
+                country = entry.get("country", "").strip()
+                date_str = entry.get("date", "")
+                actual = entry.get("actual", "")
+                forecast = entry.get("forecast", "")
+                previous = entry.get("previous", "")
+                impact = entry.get("impact", "")
 
-def fetch_fed_speeches():
-    """抓取美联储官员讲话日历"""
-    # 美联储官网通常有公开的讲话日历
-    events = []
-    try:
-        headers = {"User-Agent": "Mozilla/5.0"}
-        url = "https://www.federalreserve.gov/newsevents/calendar.htm"
-        resp = requests.get(url, headers=headers, timeout=15)
-        if resp.status_code == 200:
-            # 匹配日期和事件标题
-            matches = re.findall(
-                r'(\d{4}-\d{2}-\d{2})[^<]*</[^>]*>[^<]*<[^>]*>([^<]+)',
-                resp.text
-            )
-            for dt_str, title in matches:
-                try:
-                    dt = datetime.strptime(dt_str, "%Y-%m-%d").date()
-                    title = title.strip()
-                    if title and len(title) > 5:
-                        events.append(make_event(
-                            title, dt, "央行会议",
-                            "美联储官员讲话/活动"
-                        ))
-                except ValueError:
+                if not name or not date_str:
                     continue
-            log.info(f"美联储日历: 抓取到 {len(events)} 个事件")
+
+                dt = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+
+                if country not in ("US", "CN", "DE", "FR", "JP", "GB", "EU"):
+                    continue
+
+                cat_map = {"US": "美国经济数据", "CN": "中国经济数据",
+                           "DE": "欧洲经济数据", "FR": "欧洲经济数据",
+                           "EU": "欧洲经济数据", "JP": "日本经济数据",
+                           "GB": "欧洲经济数据"}
+                cat = cat_map.get(country, "经济数据")
+
+                desc_parts = []
+                if previous:
+                    desc_parts.append(f"前值:{previous}")
+                if forecast:
+                    desc_parts.append(f"预期:{forecast}")
+                if actual:
+                    desc_parts.append(f"实际:{actual}")
+                    label = impact_label(actual, forecast, previous)
+                    if label:
+                        desc_parts.append(label)
+
+                title = name
+                if actual and forecast:
+                    label = impact_label(actual, forecast, previous)
+                    if label:
+                        title = f"{label} {name}"
+
+                url_link = f"https://www.forexfactory.com/calendar?day={dt.isoformat()}"
+
+                events.append(make_event(
+                    title, dt, cat,
+                    " | ".join(desc_parts) if desc_parts else f"影响: {impact}",
+                    url_link
+                ))
+            except Exception:
+                continue
+
+        log.info(f"ForexFactory: 抓取到 {len(events)} 条数据")
+
     except Exception as e:
-        log.warning(f"美联储日历抓取失败: {e}")
+        log.warning(f"ForexFactory 抓取失败: {e}")
+
     return events
 
 
-# ═══════════════════════════════════════════
-# 主流程
-# ═══════════════════════════════════════════
+# ── 缓存 ────────────────────────────────────────────
+
+def _load_cache():
+    try:
+        if CACHE_FILE.exists():
+            with open(CACHE_FILE, "rb") as f:
+                return pickle.load(f)
+    except Exception:
+        pass
+    return {}
+
+
+def _save_cache(data):
+    try:
+        with open(CACHE_FILE, "wb") as f:
+            pickle.dump(data, f)
+    except Exception:
+        pass
+
+
+# ── 主流程 ──────────────────────────────────────────
 
 def build_calendar():
     year = date.today().year
     cal = Calendar()
-
     all_events = []
 
-    # 中国市场
+    # 先加实时数据（actual/forecast/previous），优先级高
+    all_events.extend(fetch_investing_data())
+
+    # 再加预设事件（被实时数据覆盖的跳过）
     all_events.extend(china_political_meetings(year))
     all_events.extend(china_economic_data(year))
-
-    # 美国市场
     all_events.extend(us_fomc_meetings(year))
     all_events.extend(us_economic_data(year))
+    all_events.extend(ecb_boe_boj_meetings(year))
+    all_events.extend(opec_and_crypto_events(year))
 
-    # 欧洲
-    all_events.extend(ecb_meetings(year))
-    all_events.extend(boe_meetings(year))
-
-    # 日本
-    all_events.extend(boj_meetings(year))
-
-    # OPEC
-    all_events.extend(opec_meetings(year))
-
-    # 加密货币
-    all_events.extend(crypto_events(year))
-
-    # 在线抓取（补充精确日期）
-    try:
-        online_events = fetch_investing_calendar()
-        all_events.extend(online_events)
-    except Exception as e:
-        log.warning(f"在线抓取跳过: {e}")
-
-    try:
-        fed_events = fetch_fed_speeches()
-        all_events.extend(fed_events)
-    except Exception as e:
-        log.warning(f"美联储日历抓取跳过: {e}")
-
-    # 去重 + 添加到日历
+    # 去重：按 (日期, 类别, 名称关键词) 过滤重复
+    cal = Calendar()
     seen = set()
     for e in all_events:
+        # 用日期 + 类别 + 名称前20字符做去重key
+        key = (e.begin.isoformat(), list(e.categories)[0] if e.categories else "", e.name[:30])
+        if key in seen:
+            continue
+        seen.add(key)
         cal.events.add(e)
-        seen.add(e.uid)
 
-    # 写入文件
     with open(ICS_FILE, "w", encoding="utf-8") as f:
         f.write(cal.serialize())
 
     log.info(f"日历已生成: {ICS_FILE} ({len(cal.events)} 个事件)")
 
-    # 也输出一份带统计的 JSON 方便调试
+    # 统计
     stats = {}
+    realtime_count = 0
     for e in cal.events:
         cat = list(e.categories)[0] if e.categories else "Other"
         stats[cat] = stats.get(cat, 0) + 1
+        if "🔴" in e.name or "🟢" in e.name:
+            realtime_count += 1
     log.info(f"事件分布: {json.dumps(stats, ensure_ascii=False, indent=2)}")
+    log.info(f"其中 {realtime_count} 个事件带有实时利好/利空标注")
 
-    # 输出 index.html 方便 GitHub Pages 展示
+    # 生成 index.html
     index_html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<title>财经日历</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>财经日历订阅</title>
 <style>
-  body {{ font-family: -apple-system, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; }}
-  h1 {{ color: #333; }}
-  .link {{ background: #f0f7ff; padding: 1rem; border-radius: 8px; margin: 1rem 0; }}
-  code {{ background: #eee; padding: 2px 6px; border-radius: 3px; word-break: break-all; }}
-  table {{ border-collapse: collapse; width: 100%; }}
-  td, th {{ padding: 6px 12px; text-align: left; border-bottom: 1px solid #ddd; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; color: #333; }}
+  .container {{ max-width: 720px; margin: 0 auto; padding: 1.5rem 1rem; }}
+  .card {{ background: #fff; border-radius: 12px; padding: 1.5rem; margin-bottom: 1rem; box-shadow: 0 1px 3px rgba(0,0,0,.08); }}
+  h1 {{ font-size: 1.5rem; margin-bottom: .5rem; }}
+  h2 {{ font-size: 1.1rem; margin: 1rem 0 .5rem; }}
+  .url-box {{ background: #f0f7ff; border: 1px solid #b8d4f0; border-radius: 8px; padding: 1rem; margin: .8rem 0; word-break: break-all; }}
+  .url-box code {{ font-size: .85rem; color: #0066cc; }}
+  button {{ background: #0066cc; color: #fff; border: none; padding: 8px 20px; border-radius: 6px; font-size: .9rem; cursor: pointer; }}
+  button:hover {{ background: #0052a3; }}
+  ol {{ padding-left: 1.2rem; }}
+  li {{ margin: .4rem 0; line-height: 1.6; }}
+  .stats {{ display: flex; flex-wrap: wrap; gap: 8px; margin: .8rem 0; }}
+  .tag {{ display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: .8rem; color: #fff; }}
+  .tag.red {{ background: #e53935; }}
+  .tag.orange {{ background: #f57c00; }}
+  .tag.blue {{ background: #1e88e5; }}
+  .tag.purple {{ background: #7b1fa2; }}
+  .tag.green {{ background: #388e3c; }}
+  .tag.gold {{ background: #f9a825; color: #333; }}
+  .tag.cyan {{ background: #00838f; }}
+  .footer {{ text-align: center; color: #999; font-size: .75rem; margin-top: 1.5rem; }}
+  .legend {{ display: flex; gap: 1rem; flex-wrap: wrap; margin: .5rem 0; font-size: .85rem; }}
+  .legend span {{ display: flex; align-items: center; gap: 4px; }}
 </style>
 </head>
 <body>
-<h1>财经日历订阅</h1>
-<p>共 {len(cal.events)} 个事件，每日自动更新</p>
-<div class="link">
-  <strong>订阅链接（复制到手机日历）：</strong><br>
-  <code id="url"></code>
-  <button onclick="copy()" style="margin-top:8px;padding:6px 16px;">复制链接</button>
+<div class="container">
+  <div class="card">
+    <h1>财经日历订阅</h1>
+    <p style="color:#666;margin-bottom:.5rem;">覆盖中国/美国/欧洲/日本 — 经济数据 + 央行会议 + 重要政治事件</p>
+    <div class="legend">
+      <span>🟢 利好</span> <span>🔴 利空</span> <span>⚪ 中性</span>
+      <span style="margin-left:8px;">数据发布后自动标注</span>
+    </div>
+    <div class="stats">
+      {"".join(f'<span class="tag {["red","orange","blue","purple","green","gold","cyan"][i%7]}">{k}: {v}</span>' for i, (k, v) in enumerate(sorted(stats.items())))}
+    </div>
+    <p style="font-size:.85rem;color:#888;">共 {len(cal.events)} 个事件，含 {realtime_count} 条实时数据 · 每日自动更新</p>
+  </div>
+
+  <div class="card">
+    <h2>订阅链接</h2>
+    <div class="url-box">
+      <code id="url"></code>
+    </div>
+    <button onclick="copy()">复制链接</button>
+  </div>
+
+  <div class="card">
+    <h2>手机订阅方法</h2>
+    <ol>
+      <li><strong>iPhone</strong>: 设置 → 日历 → 账户 → 添加账户 → 其他 → 添加已订阅的日历 → 粘贴链接</li>
+      <li><strong>Android原生</strong>: Google日历 → 设置 → 添加日历 → 通过网址 → 粘贴链接</li>
+      <li><strong>华为/小米/OPPO</strong>: 日历App → 设置 → 订阅日历 → 添加 → 粘贴链接</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <h2>数据来源</h2>
+    <p style="font-size:.85rem;line-height:1.8;">
+      Investing.com 实时经济数据（含前值/预期/实际值）<br>
+      美联储 FOMC 官方日历<br>
+      欧央行/英央行/日央行 官方会议日历<br>
+      中国国家统计局 数据发布时间表<br>
+      OPEC 官方会议日历
+    </p>
+  </div>
+
+  <p class="footer">每日 UTC 0:00 自动更新 · 最后更新: {datetime.utcnow().strftime("%Y-%m-%d %H:%M")} UTC</p>
 </div>
-<h2>使用说明</h2>
-<ol>
-  <li><strong>iPhone</strong>: 设置 → 日历 → 账户 → 添加账户 → 其他 → 添加已订阅的日历 → 粘贴链接</li>
-  <li><strong>Android</strong>: Google 日历 → 设置 → 添加日历 → 通过网址 → 粘贴链接</li>
-  <li><strong>华为/小米等</strong>: 日历App → 设置 → 订阅日历 → 添加 → 粘贴链接</li>
-</ol>
-<h2>事件分布</h2>
-<table>
-<tr><th>类别</th><th>数量</th></tr>
-{"".join(f'<tr><td>{k}</td><td>{v}</td></tr>' for k, v in sorted(stats.items()))}
-</table>
-<p style="color:#999;font-size:12px;">最后更新: {datetime.now().strftime("%Y-%m-%d %H:%M UTC")}</p>
 <script>
 document.getElementById('url').textContent = window.location.href.replace('index.html', 'calendar.ics');
 function copy() {{
   navigator.clipboard.writeText(document.getElementById('url').textContent);
-  alert('已复制！');
+  alert('已复制！去手机日历粘贴即可');
 }}
 </script>
 </body>
